@@ -1,7 +1,8 @@
 
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import SynchronizedPlayer from "./SynchronizedPlayer";
 import Link from "next/link";
 import {
   Headphones,
@@ -17,6 +18,8 @@ import {
 } from "lucide-react";
 import { supabase } from "@/lib/supabase/client";
 import type { RealtimeChannel } from "@supabase/supabase-js";
+
+
 
 interface RoomClientProps {
   roomId: string;
@@ -41,6 +44,11 @@ interface PresencePayload {
   participantId: string;
 }
 
+type ConnectionStatus =
+  | "disconnected"
+  | "connecting"
+  | "subscribed";
+
 export default function RoomClient({ roomId }: RoomClientProps) {
   const normalizedRoomId =
     typeof roomId === "string" ? roomId.trim().toUpperCase() : "";
@@ -49,43 +57,94 @@ export default function RoomClient({ roomId }: RoomClientProps) {
   const [joined, setJoined] = useState(false);
   const [joining, setJoining] = useState(false);
   const [participants, setParticipants] = useState<Participant[]>([]);
-  const [connectionStatus, setConnectionStatus] = useState("disconnected");
+  const [connectionStatus, setConnectionStatus] =
+    useState<ConnectionStatus>("disconnected");
   const [message, setMessage] = useState("");
   const [copied, setCopied] = useState(false);
-  const [currentParticipantKey, setCurrentParticipantKey] =
-    useState<string | null>(null);
+  const [currentParticipantKey, setCurrentParticipantKey] = useState<string | null>(null);
+    const [roomChannel, setRoomChannel] =useState<RealtimeChannel | null>(null);
 
   const channelRef = useRef<RealtimeChannel | null>(null);
   const participantKeyRef = useRef<string | null>(null);
+  const registeredRef = useRef(false);
+  const mountedRef = useRef(true);
 
-  // Retrieve or create a persistent browser participant ID.
-  function getParticipantKey(): string {
-    let key = localStorage.getItem("together_participant_id");
+  // Each browser tab gets its own identity.
+  // Reloading the same tab preserves that identity.
+  const getParticipantKey = useCallback((): string => {
+    let key = sessionStorage.getItem("together_participant_id");
 
     if (!key) {
       key = crypto.randomUUID();
-      localStorage.setItem("together_participant_id", key);
+      sessionStorage.setItem("together_participant_id", key);
     }
 
     return key;
-  }
+  }, []);
 
-  // Convert Supabase Presence state into our participant list.
-  function updateParticipants(channel: RealtimeChannel) {
-    const presenceState = channel.presenceState<PresencePayload>();
+  // Read current Supabase Realtime presence.
+  const updateParticipants = useCallback(
+    (channel: RealtimeChannel) => {
+      const presenceState =
+        channel.presenceState<PresencePayload>();
 
-    const onlineParticipants = Object.values(presenceState)
-      .flat()
-      .map((entry) => ({
-        participantKey: entry.participantKey,
-        displayName: entry.displayName,
-        participantId: entry.participantId,
-      }));
+      const onlineParticipants = Object.values(presenceState)
+        .flat()
+        .map((entry) => ({
+          participantKey: entry.participantKey,
+          displayName: entry.displayName,
+          participantId: entry.participantId,
+        }));
 
-    setParticipants(onlineParticipants);
-  }
+      if (mountedRef.current) {
+        setParticipants(onlineParticipants);
+      }
+    },
+    []
+  );
 
-  // Join the room through PostgreSQL and connect to Realtime.
+  // Clean up the Realtime channel and database membership.
+  const cleanupRoom = useCallback(async () => {
+    const channel = channelRef.current;
+    const participantKey = participantKeyRef.current;
+
+    channelRef.current = null;
+
+    if (channel) {
+      try {
+        await supabase.removeChannel(channel);
+      } catch (error) {
+        console.error("Channel cleanup failed:", error);
+      }
+    }
+
+    if (participantKey && registeredRef.current) {
+      try {
+        const { error } = await supabase.rpc("leave_room", {
+          p_room_code: normalizedRoomId,
+          p_participant_key: participantKey,
+        });
+
+        if (error) {
+          console.error("Leave room RPC failed:", error);
+        }
+      } catch (error) {
+        console.error("Leave room failed:", error);
+      }
+    }
+
+    registeredRef.current = false;
+    participantKeyRef.current = null;
+
+    if (mountedRef.current) {
+      setJoined(false);
+      setParticipants([]);
+      setCurrentParticipantKey(null);
+      setConnectionStatus("disconnected");
+    }
+  }, [normalizedRoomId]);
+
+  // Join the room.
   async function joinRoom() {
     const name = displayName.trim();
 
@@ -95,7 +154,7 @@ export default function RoomClient({ roomId }: RoomClientProps) {
     }
 
     if (!name) {
-      setMessage("Please enter your name to join the room.");
+      setMessage("Please enter your name.");
       return;
     }
 
@@ -104,27 +163,26 @@ export default function RoomClient({ roomId }: RoomClientProps) {
       return;
     }
 
-    if (channelRef.current) {
-      setMessage("You are already connecting to a room.");
+    if (joining || channelRef.current) {
       return;
     }
 
     setJoining(true);
     setMessage("");
+    setConnectionStatus("connecting");
+
 
     try {
       const participantKey = getParticipantKey();
 
-      participantKeyRef.current = participantKey;
-      setCurrentParticipantKey(participantKey);
-
-      console.log("Joining room with:", {
+      console.log("Joining room:", {
         roomCode: normalizedRoomId,
         participantKey,
         displayName: name,
       });
 
-      // Step 1: Register participant in Supabase.
+      // Step 1: Register participant in PostgreSQL.
+      // The database enforces the two-person room limit.
       const { data, error } = await supabase.rpc("join_room", {
         p_room_code: normalizedRoomId,
         p_participant_key: participantKey,
@@ -132,7 +190,7 @@ export default function RoomClient({ roomId }: RoomClientProps) {
       });
 
       if (error) {
-        console.error("Supabase RPC error:", {
+        console.error("Join room RPC failed:", {
           message: error.message,
           code: error.code,
           details: error.details,
@@ -142,26 +200,33 @@ export default function RoomClient({ roomId }: RoomClientProps) {
         throw new Error(error.message);
       }
 
-      console.log("Join room response:", data);
-
       const result = data?.[0] as JoinRoomResponse | undefined;
 
       if (!result?.room_id || !result?.participant_id) {
-        throw new Error("Unable to retrieve room information.");
+        throw new Error("Invalid room response from server.");
       }
 
-      // Step 2: Create a realtime channel for this room.
-      const channel = supabase.channel(`room:${result.room_id}`, {
-        config: {
-          presence: {
-            key: participantKey,
+      // Record successful database registration.
+      participantKeyRef.current = participantKey;
+      registeredRef.current = true;
+
+      setCurrentParticipantKey(participantKey);
+
+      // Step 2: Create the room's Realtime channel.
+      const channel = supabase.channel(
+        `room:${result.room_id}`,
+        {
+          config: {
+            presence: {
+              key: participantKey,
+            },
           },
-        },
-      });
+        }
+      );
 
       channelRef.current = channel;
 
-      // Step 3: Listen for participant presence changes.
+      // Step 3: Listen for presence changes.
       channel
         .on("presence", { event: "sync" }, () => {
           updateParticipants(channel);
@@ -173,13 +238,11 @@ export default function RoomClient({ roomId }: RoomClientProps) {
           updateParticipants(channel);
         });
 
-      // Step 4: Subscribe to the channel.
+      // Step 4: Subscribe to Realtime.
       channel.subscribe(async (status, err) => {
-        console.log("Realtime status:", status);
+        console.log("Realtime channel status:", status);
 
         if (status === "SUBSCRIBED") {
-          setConnectionStatus("subscribed");
-
           try {
             const trackStatus = await channel.track({
               participantKey,
@@ -188,17 +251,30 @@ export default function RoomClient({ roomId }: RoomClientProps) {
             });
 
             if (trackStatus !== "ok") {
-              console.error("Presence tracking failed:", trackStatus);
-              setMessage("Connected, but unable to update your presence.");
+              throw new Error(
+                `Presence tracking failed: ${trackStatus}`
+              );
+            }
+
+            if (!mountedRef.current) {
               return;
             }
 
             updateParticipants(channel);
+            setRoomChannel(channel);
+            setConnectionStatus("subscribed");
             setJoined(true);
             setMessage("");
-          } catch (trackError) {
-            console.error("Presence tracking error:", trackError);
-            setMessage("Unable to update your online presence.");
+          } catch (error) {
+            console.error("Presence tracking error:", error);
+
+            await cleanupRoom();
+
+            if (mountedRef.current) {
+              setMessage(
+                "Unable to establish your online presence. Please try again."
+              );
+            }
           }
         }
 
@@ -207,66 +283,85 @@ export default function RoomClient({ roomId }: RoomClientProps) {
           status === "TIMED_OUT" ||
           status === "CLOSED"
         ) {
-          console.error("Realtime subscription failed:", err);
-          setConnectionStatus("disconnected");
-          setMessage(
-            "Unable to connect to the listening room. Please try again."
-          );
+          console.error("Realtime connection failed:", err);
+
+          await cleanupRoom();
+
+          if (mountedRef.current) {
+            setMessage(
+              "Unable to connect to the listening room. Please try again."
+            );
+          }
         }
       });
     } catch (error: unknown) {
       console.error("Join room failed:", error);
 
-      setConnectionStatus("disconnected");
+      // Remove any partially registered participant.
+      await cleanupRoom();
 
-      if (error instanceof Error) {
-        setMessage(error.message);
-      } else {
-        setMessage("Unable to join room. Check the browser console.");
+      if (mountedRef.current) {
+        setMessage(
+          error instanceof Error
+            ? error.message
+            : "Unable to join room. Please try again."
+        );
       }
     } finally {
-      setJoining(false);
+      if (mountedRef.current) {
+        setJoining(false);
+      }
     }
   }
 
-  // Leave the room when the component is unmounted.
+  // Component lifecycle.
   useEffect(() => {
+    mountedRef.current = true;
+
     return () => {
+      mountedRef.current = false;
+
       const channel = channelRef.current;
       const participantKey = participantKeyRef.current;
 
+      channelRef.current = null;
+
       if (channel) {
-        void channel.untrack();
         void supabase.removeChannel(channel);
-        channelRef.current = null;
       }
 
-      if (participantKey && normalizedRoomId) {
+      if (participantKey && registeredRef.current) {
         void supabase.rpc("leave_room", {
           p_room_code: normalizedRoomId,
           p_participant_key: participantKey,
         });
+
+        registeredRef.current = false;
       }
     };
   }, [normalizedRoomId]);
 
-  // Copy the room invitation link.
+  // Copy invitation link.
   async function copyInviteLink() {
     try {
-      await navigator.clipboard.writeText(window.location.href);
+      await navigator.clipboard.writeText(
+        window.location.href
+      );
+
       setCopied(true);
 
       window.setTimeout(() => {
         setCopied(false);
       }, 2000);
     } catch (error) {
-      console.error("Copy invitation link failed:", error);
+      console.error("Copy link failed:", error);
       setMessage("Unable to copy invitation link.");
     }
   }
 
   return (
     <main className="relative min-h-screen overflow-hidden bg-[#080F20] text-white">
+
       {/* Background */}
       <div className="pointer-events-none absolute -left-40 top-20 h-96 w-96 rounded-full bg-blue-600/10 blur-[120px]" />
       <div className="pointer-events-none absolute -right-40 top-80 h-96 w-96 rounded-full bg-sky-500/10 blur-[120px]" />
@@ -288,14 +383,22 @@ export default function RoomClient({ roomId }: RoomClientProps) {
             className={`h-2 w-2 rounded-full ${
               connectionStatus === "subscribed"
                 ? "bg-green-400"
-                : "bg-slate-500"
+                : connectionStatus === "connecting"
+                  ? "bg-yellow-400"
+                  : "bg-slate-500"
             }`}
           />
-          {joined ? "Connected" : "Listening room"}
+
+          {joined
+            ? "Connected"
+            : connectionStatus === "connecting"
+              ? "Connecting..."
+              : "Listening room"}
         </div>
       </nav>
 
       <section className="relative z-10 mx-auto max-w-5xl px-6 pb-20 pt-12 sm:pt-20">
+
         {/* Heading */}
         <div className="text-center">
           <div className="mx-auto mb-6 flex h-20 w-20 items-center justify-center rounded-3xl border border-blue-400/20 bg-blue-500/10">
@@ -316,23 +419,27 @@ export default function RoomClient({ roomId }: RoomClientProps) {
           </h1>
 
           <p className="mx-auto mt-5 max-w-lg text-slate-400">
-            Invite someone and enjoy your favourite music together, from
-            anywhere.
+            Invite someone and enjoy your favourite music
+            together, from anywhere.
           </p>
         </div>
 
         {/* Room cards */}
         <div className="mx-auto mt-14 grid max-w-3xl gap-5 md:grid-cols-2">
+
           {/* Invitation card */}
           <div className="rounded-3xl border border-blue-400/20 bg-gradient-to-br from-blue-500/10 to-[#101B32] p-7">
             <div className="flex items-center justify-between">
               <Radio className="text-blue-400" size={28} />
+
               <span className="rounded-full bg-blue-500/10 px-3 py-1 text-xs text-blue-300">
                 Private room
               </span>
             </div>
 
-            <p className="mt-8 text-sm text-slate-400">YOUR ROOM CODE</p>
+            <p className="mt-8 text-sm text-slate-400">
+              YOUR ROOM CODE
+            </p>
 
             <h2 className="mt-3 break-all text-3xl font-bold tracking-widest text-blue-300">
               {normalizedRoomId || "Room unavailable"}
@@ -351,7 +458,10 @@ export default function RoomClient({ roomId }: RoomClientProps) {
           {/* Participants card */}
           <div className="rounded-3xl border border-white/10 bg-[#111D33]/80 p-7">
             <div className="flex items-center justify-between">
-              <h2 className="text-lg font-semibold">Listening together</h2>
+              <h2 className="text-lg font-semibold">
+                Listening together
+              </h2>
+
               <Users className="text-blue-400" />
             </div>
 
@@ -372,7 +482,9 @@ export default function RoomClient({ roomId }: RoomClientProps) {
                   <div className="min-w-0 flex-1">
                     <p className="truncate font-semibold">
                       {participant.displayName}
-                      {currentParticipantKey === participant.participantKey
+
+                      {currentParticipantKey ===
+                      participant.participantKey
                         ? " (You)"
                         : ""}
                     </p>
@@ -396,6 +508,7 @@ export default function RoomClient({ roomId }: RoomClientProps) {
                     <p className="font-semibold text-slate-300">
                       Waiting for friend
                     </p>
+
                     <p className="text-xs text-slate-500">
                       Share your invitation link
                     </p>
@@ -426,7 +539,9 @@ export default function RoomClient({ roomId }: RoomClientProps) {
             >
               <input
                 value={displayName}
-                onChange={(event) => setDisplayName(event.target.value)}
+                onChange={(event) =>
+                  setDisplayName(event.target.value)
+                }
                 maxLength={30}
                 placeholder="Your name"
                 disabled={joining || !normalizedRoomId}
@@ -439,23 +554,30 @@ export default function RoomClient({ roomId }: RoomClientProps) {
                 className="flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 font-semibold hover:bg-blue-500 disabled:opacity-50"
               >
                 {joining ? (
-                  <Loader2 className="animate-spin" size={18} />
+                  <Loader2
+                    className="animate-spin"
+                    size={18}
+                  />
                 ) : (
                   <Users size={18} />
                 )}
+
                 {joining ? "Joining..." : "Join room"}
               </button>
             </form>
 
             {message && (
-              <p role="alert" className="mt-4 text-sm text-red-400">
+              <p
+                role="alert"
+                className="mt-4 text-sm text-red-400"
+              >
                 {message}
               </p>
             )}
           </div>
         )}
 
-        {/* Successfully connected */}
+        {/* Connected state */}
         {joined && (
           <div className="mx-auto mt-6 max-w-3xl rounded-2xl border border-green-500/20 bg-green-500/5 p-5 text-center">
             <div className="flex items-center justify-center gap-2 text-green-400">
@@ -466,21 +588,9 @@ export default function RoomClient({ roomId }: RoomClientProps) {
         )}
 
         {/* Player preview */}
-        <div className="mx-auto mt-6 max-w-3xl rounded-3xl border border-white/10 bg-[#111D33]/60 p-7">
-          <div className="flex items-center gap-4">
-            <Music2 className="text-blue-400" size={28} />
-
-            <div>
-              <h3 className="font-semibold">
-                Your music experience starts here
-              </h3>
-
-              <p className="mt-1 text-sm text-slate-400">
-                The synchronized music player is our next milestone.
-              </p>
-            </div>
-          </div>
-        </div>
+      {joined && roomChannel && (
+  <SynchronizedPlayer channel={roomChannel} />
+)}
 
         {/* Back to home */}
         <div className="mt-10 text-center">
