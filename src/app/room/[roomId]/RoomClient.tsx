@@ -2,8 +2,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import SynchronizedPlayer from "./SynchronizedPlayer";
+import YouTubePlayer from "./YouTubePlayer";
+import YouTubeSearch, { type YouTubeVideo } from "./YouTubeSearch";
 import Link from "next/link";
+
 import {
   Headphones,
   Copy,
@@ -13,13 +15,11 @@ import {
   Sparkles,
   Plus,
   Loader2,
-  Music2,
   Wifi,
 } from "lucide-react";
+
 import { supabase } from "@/lib/supabase/client";
 import type { RealtimeChannel } from "@supabase/supabase-js";
-
-
 
 interface RoomClientProps {
   roomId: string;
@@ -59,17 +59,25 @@ export default function RoomClient({ roomId }: RoomClientProps) {
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus>("disconnected");
+
   const [message, setMessage] = useState("");
   const [copied, setCopied] = useState(false);
-  const [currentParticipantKey, setCurrentParticipantKey] = useState<string | null>(null);
-    const [roomChannel, setRoomChannel] =useState<RealtimeChannel | null>(null);
+
+  const [currentParticipantKey, setCurrentParticipantKey] =
+    useState<string | null>(null);
+
+  const [roomChannel, setRoomChannel] =
+    useState<RealtimeChannel | null>(null);
+
+  const [selectedVideo, setSelectedVideo] =
+    useState<YouTubeVideo | null>(null);
 
   const channelRef = useRef<RealtimeChannel | null>(null);
   const participantKeyRef = useRef<string | null>(null);
   const registeredRef = useRef(false);
   const mountedRef = useRef(true);
 
-  // Each browser tab gets its own identity.
+  // Each browser tab gets its own participant identity.
   // Reloading the same tab preserves that identity.
   const getParticipantKey = useCallback((): string => {
     let key = sessionStorage.getItem("together_participant_id");
@@ -82,7 +90,7 @@ export default function RoomClient({ roomId }: RoomClientProps) {
     return key;
   }, []);
 
-  // Read current Supabase Realtime presence.
+  // Update the online participants from Supabase Presence.
   const updateParticipants = useCallback(
     (channel: RealtimeChannel) => {
       const presenceState =
@@ -138,13 +146,15 @@ export default function RoomClient({ roomId }: RoomClientProps) {
 
     if (mountedRef.current) {
       setJoined(false);
+      setRoomChannel(null);
       setParticipants([]);
       setCurrentParticipantKey(null);
+      setSelectedVideo(null);
       setConnectionStatus("disconnected");
     }
   }, [normalizedRoomId]);
 
-  // Join the room.
+  // Join the listening room.
   async function joinRoom() {
     const name = displayName.trim();
 
@@ -171,7 +181,6 @@ export default function RoomClient({ roomId }: RoomClientProps) {
     setMessage("");
     setConnectionStatus("connecting");
 
-
     try {
       const participantKey = getParticipantKey();
 
@@ -182,7 +191,6 @@ export default function RoomClient({ roomId }: RoomClientProps) {
       });
 
       // Step 1: Register participant in PostgreSQL.
-      // The database enforces the two-person room limit.
       const { data, error } = await supabase.rpc("join_room", {
         p_room_code: normalizedRoomId,
         p_participant_key: participantKey,
@@ -226,7 +234,7 @@ export default function RoomClient({ roomId }: RoomClientProps) {
 
       channelRef.current = channel;
 
-      // Step 3: Listen for presence changes.
+      // Step 3: Listen for Presence changes.
       channel
         .on("presence", { event: "sync" }, () => {
           updateParticipants(channel);
@@ -297,7 +305,6 @@ export default function RoomClient({ roomId }: RoomClientProps) {
     } catch (error: unknown) {
       console.error("Join room failed:", error);
 
-      // Remove any partially registered participant.
       await cleanupRoom();
 
       if (mountedRef.current) {
@@ -314,7 +321,71 @@ export default function RoomClient({ roomId }: RoomClientProps) {
     }
   }
 
-  // Component lifecycle.
+  // Listen for video selections from other participants.
+  useEffect(() => {
+    if (!roomChannel) return;
+
+    const handleVideoSelection = ({
+      payload,
+    }: {
+      payload: YouTubeVideo;
+    }) => {
+      if (
+        !payload ||
+        typeof payload.videoId !== "string" ||
+        typeof payload.title !== "string" ||
+        typeof payload.channelTitle !== "string" ||
+        typeof payload.thumbnail !== "string"
+      ) {
+        console.error("Invalid video selection received:", payload);
+        return;
+      }
+
+      console.log("Received selected YouTube video:", payload);
+
+      setSelectedVideo(payload);
+    };
+
+    roomChannel.on(
+      "broadcast",
+      { event: "youtube-video-selected" },
+      handleVideoSelection
+    );
+  }, [roomChannel]);
+
+  // Broadcast the selected video to everyone in the room.
+  async function handleSelectVideo(video: YouTubeVideo) {
+    if (!roomChannel) {
+      setMessage("You are not connected to the listening room.");
+      return;
+    }
+
+    setMessage("");
+
+    try {
+      const { error } = await roomChannel.send({
+        type: "broadcast",
+        event: "youtube-video-selected",
+        payload: video,
+      });
+
+      if (error) {
+        console.error("Video selection broadcast failed:", error);
+        setMessage("Unable to share the selected video.");
+        return;
+      }
+
+      // Update the current participant's player.
+      setSelectedVideo(video);
+
+      console.log("Selected YouTube video:", video);
+    } catch (error) {
+      console.error("Video selection error:", error);
+      setMessage("Unable to share the selected video.");
+    }
+  }
+
+  // Component lifecycle and cleanup.
   useEffect(() => {
     mountedRef.current = true;
 
@@ -482,9 +553,7 @@ export default function RoomClient({ roomId }: RoomClientProps) {
                   <div className="min-w-0 flex-1">
                     <p className="truncate font-semibold">
                       {participant.displayName}
-
-                      {currentParticipantKey ===
-                      participant.participantKey
+                      {currentParticipantKey === participant.participantKey
                         ? " (You)"
                         : ""}
                     </p>
@@ -554,10 +623,7 @@ export default function RoomClient({ roomId }: RoomClientProps) {
                 className="flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 font-semibold hover:bg-blue-500 disabled:opacity-50"
               >
                 {joining ? (
-                  <Loader2
-                    className="animate-spin"
-                    size={18}
-                  />
+                  <Loader2 className="animate-spin" size={18} />
                 ) : (
                   <Users size={18} />
                 )}
@@ -587,10 +653,28 @@ export default function RoomClient({ roomId }: RoomClientProps) {
           </div>
         )}
 
-        {/* Player preview */}
-      {joined && roomChannel && (
-  <SynchronizedPlayer channel={roomChannel} />
-)}
+        {/* YouTube music search and player */}
+        {joined && roomChannel && (
+          <>
+            <YouTubeSearch onSelect={handleSelectVideo} />
+
+            <YouTubePlayer
+              channel={roomChannel}
+              videoId={selectedVideo?.videoId ?? null}
+              title={selectedVideo?.title ?? ""}
+            />
+          </>
+        )}
+
+        {/* Selection / room messages */}
+        {message && joined && (
+          <p
+            role="alert"
+            className="mx-auto mt-4 max-w-3xl text-center text-sm text-red-400"
+          >
+            {message}
+          </p>
+        )}
 
         {/* Back to home */}
         <div className="mt-10 text-center">
